@@ -546,9 +546,9 @@ async function loadSettings() {
   try {
     const theme = await window.wallpaperApi.getTheme();
     if (theme) {
-      document.documentElement.style.setProperty('--btn-like', theme.btnLike || '#4caf50');
-      document.documentElement.style.setProperty('--btn-dislike', theme.btnDislike || '#f44336');
-      document.documentElement.style.setProperty('--btn-settings', theme.btnSettings || '#2196f3');
+      document.documentElement.style.setProperty('--btn-like', theme.btnLike || '#7ea88b');
+      document.documentElement.style.setProperty('--btn-dislike', theme.btnDislike || '#b97b74');
+      document.documentElement.style.setProperty('--btn-settings', theme.btnSettings || '#8498ae');
       document.documentElement.style.setProperty('--main-radius', theme.borderRadius || '24px');
     }
   } catch (e) {
@@ -635,9 +635,9 @@ async function saveSettings() {
       textSecondary: fieldValue('theme_text_secondary'),
       borderColor: fieldValue('theme_border_color'),
       preset: fieldValue('theme_preset'),
-      btnLike: fieldValue('theme_btn_like') || '#4caf50',
-      btnDislike: fieldValue('theme_btn_dislike') || '#f44336',
-      btnSettings: fieldValue('theme_btn_settings') || '#2196f3',
+      btnLike: fieldValue('theme_btn_like') || '#7ea88b',
+      btnDislike: fieldValue('theme_btn_dislike') || '#b97b74',
+      btnSettings: fieldValue('theme_btn_settings') || '#8498ae',
       borderRadius: fieldValue('theme_border_radius') || '16px',
       // 位置由悬浮窗自己按贴边方向维护，这里没有对应控件时不能覆盖
       position: el('float_position') ? fieldValue('float_position') : undefined,

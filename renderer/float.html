@@ -6,47 +6,52 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     :root {
-      --bg-color: rgba(255, 255, 255, 0.9);
-      --main-color: #007acc;
-      --text-color: #333333;
-      --text-secondary: #666666;
-      --border-color: #dddddd;
-      --btn-like: #4caf50;
-      --btn-dislike: #f44336;
-      --btn-settings: #2196f3;
-      --btn-next: #ff9800;
-      --radius: 10px;
-      --trigger-width: 18px;   /* 默认触发条宽度 */
-      --trigger-handle: 8px;   /* 展开后作为拖把手的宽度 */
+      /* 按钮配色（可在设置页自定义，这里只用作描边与悬停强调，不再铺满整块按钮） */
+      --btn-like: #7ea88b;
+      --btn-dislike: #b97b74;
+      --btn-settings: #8498ae;
+      --btn-next: #b89a68;
+      --radius: 12px;
+      --trigger-width: 16px;   /* 收起时的触发条宽度 */
+      --trigger-handle: 7px;   /* 展开后作为拖把手的宽度 */
+
+      /* 面板本身：中性深灰、细线、无渐变，避免花哨感 */
+      --surface: rgba(24, 25, 27, 0.94);
+      --surface-soft: rgba(24, 25, 27, 0.78);
+      --line: rgba(255, 255, 255, 0.10);
+      --text: rgba(255, 255, 255, 0.82);
+      --text-dim: rgba(255, 255, 255, 0.38);
+      --hover: rgba(255, 255, 255, 0.07);
     }
 
     body {
-      font-family: "Microsoft YaHei", sans-serif;
-      padding: 0;
+      font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
       width: 100px;
       height: 180px;
-      /* 窗口本身完全透明：透明区域不拦截鼠标，不遮挡其他窗口 */
       background: transparent;
       overflow: hidden;
       position: relative;
       cursor: default;
+      /* 关键：收起时只有触发条接收鼠标，透明区域不响应、也不展开面板 */
+      pointer-events: none;
+      -webkit-user-select: none;
+      user-select: none;
     }
+    body.expanded { pointer-events: auto; }
 
-    /* 边缘触发条（同时也是拖动把手）：始终可见，极窄
+    /* 边缘触发条（同时是拖动把手）：始终可见，极窄
        方向随窗口实际贴住的屏幕边实时变化：left/right 为竖条，top/bottom 为横条 */
     .trigger-bar {
       position: absolute;
-      background: rgba(0, 122, 204, 0.4);
-      cursor: pointer;
       z-index: 2;
+      pointer-events: auto;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 14px;
-      color: #ffffff;
-      user-select: none;
-      opacity: 0.85;
-      transition: opacity 0.15s ease, width 0.15s ease, height 0.15s ease, background 0.15s ease;
+      background: var(--surface-soft);
+      border: 1px solid var(--line);
+      cursor: pointer;
+      transition: background 0.15s ease, width 0.15s ease, height 0.15s ease, opacity 0.15s ease;
     }
     /* 左侧贴边：竖条 */
     body.edge-left .trigger-bar {
@@ -88,26 +93,34 @@
     body.expanded.edge-left .trigger-bar,
     body.expanded.edge-right .trigger-bar {
       width: var(--trigger-handle);
-      opacity: 0.5;
-      background: rgba(0, 122, 204, 0.55);
+      opacity: 0.72;
     }
     body.expanded.edge-top .trigger-bar,
     body.expanded.edge-bottom .trigger-bar {
       height: var(--trigger-handle);
-      opacity: 0.5;
-      background: rgba(0, 122, 204, 0.55);
+      opacity: 0.72;
     }
     .trigger-bar:hover {
+      background: rgba(38, 40, 43, 0.96);
       opacity: 1;
-      background: rgba(0, 122, 204, 0.7);
     }
-    /* 箭头始终指向面板展开的方向 */
-    .arrow {
-      display: inline-block;
-      transition: transform 0.15s ease;
+
+    /* 箭头始终指向面板展开的方向（base 箭头朝右） */
+    .arrow { display: flex; }
+    .arrow svg {
+      width: 10px;
+      height: 10px;
+      display: block;
+      fill: none;
+      stroke: rgba(255, 255, 255, 0.62);
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      transition: stroke 0.15s ease, transform 0.15s ease;
     }
-    body.edge-right .arrow { transform: rotate(0deg); }
-    body.edge-left .arrow { transform: rotate(180deg); }
+    .trigger-bar:hover .arrow svg { stroke: #fff; }
+    body.edge-left .arrow { transform: rotate(0deg); }
+    body.edge-right .arrow { transform: rotate(180deg); }
     body.edge-top .arrow { transform: rotate(90deg); }
     body.edge-bottom .arrow { transform: rotate(-90deg); }
 
@@ -120,12 +133,11 @@
       bottom: 0;
       display: flex;
       flex-direction: column;
-      align-items: center;
-      padding: 8px;
-      background: var(--bg-color);
-      border-radius: var(--radius);
-      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-      border: 1px solid var(--border-color);
+      padding: 10px 8px 8px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: min(var(--radius), 14px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
       opacity: 0;
       pointer-events: none;
       transition: opacity 0.15s ease;
@@ -136,61 +148,91 @@
       pointer-events: auto;
     }
 
-    .btn-group {
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-      width: 100%;
+    .panel-title {
+      padding: 2px 6px 8px;
+      font-size: 8px;
+      letter-spacing: 0.14em;
+      color: var(--text-dim);
+      white-space: nowrap;
     }
 
-    button {
-      padding: 7px 10px;
-      border: none;
-      border-radius: 6px;
-      cursor: pointer;
-      font-size: 12px;
-      font-weight: 600;
-      transition: all 0.15s ease;
+    .actions { display: flex; flex-direction: column; gap: 2px; }
+
+    .action {
+      position: relative;
+      width: 100%;
+      height: 28px;
       display: flex;
       align-items: center;
-      justify-content: center;
-      gap: 6px;
-      width: 100%;
-      color: white;
+      gap: 9px;
+      padding: 0 7px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 400;
+      letter-spacing: 0.02em;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
     }
+    /* 悬停时左侧一道极细的强调线，颜色跟随主题，但不再铺满背景 */
+    .action::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 5px;
+      bottom: 5px;
+      width: 2px;
+      border-radius: 2px;
+      background: var(--accent);
+      opacity: 0;
+      transition: opacity 0.14s ease;
+    }
+    .action:hover { background: var(--hover); color: #fff; }
+    .action:hover::before { opacity: 1; }
+    .action:active { background: rgba(255, 255, 255, 0.11); }
+    .action:disabled { opacity: 0.4; cursor: default; }
+    .action:disabled:hover { background: transparent; color: var(--text); }
+    .action:disabled:hover::before { opacity: 0; }
 
-    button.like { background: var(--btn-like); }
-    button.like:hover { background: #43a047; }
-    button.like:active { transform: scale(0.96); }
-
-    button.dislike { background: var(--btn-dislike); }
-    button.dislike:hover { background: #d32f2f; }
-    button.dislike:active { transform: scale(0.96); }
-
-    button.next { background: var(--btn-next); }
-    button.next:hover { filter: brightness(1.1); }
-    button.next:active { transform: scale(0.96); }
-
-    button.settings { background: var(--btn-settings); }
-    button.settings:hover { background: #1976d2; }
-    button.settings:active { transform: scale(0.96); }
+    .action svg {
+      width: 14px;
+      height: 14px;
+      flex: 0 0 14px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.6;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .action.like { --accent: var(--btn-like); }
+    .action.dislike { --accent: var(--btn-dislike); }
+    .action.next { --accent: var(--btn-next); }
+    .action.settings { --accent: var(--btn-settings); }
+    .action:hover svg { color: var(--accent); }
 
     .hint {
+      margin-top: auto;
+      padding-bottom: 1px;
       font-size: 10px;
-      color: var(--text-secondary);
-      margin-top: 6px;
+      line-height: 1.4;
+      color: var(--text-dim);
       text-align: center;
       pointer-events: none;
-      line-height: 1.4;
-      word-break: break-all;
     }
-    .hint.ok { color: var(--btn-like); font-weight: 600; }
-    .hint.err { color: var(--btn-dislike); font-weight: 600; }
+    .hint.ok { color: var(--btn-like); }
+    .hint.err { color: var(--btn-dislike); }
+    .hint.ok { color: color-mix(in srgb, var(--btn-like) 62%, #ffffff); }
+    .hint.err { color: color-mix(in srgb, var(--btn-dislike) 62%, #ffffff); }
 
     /* 拖动提示文字（仅在触发条上，跟随触发条方向摆放） */
     .drag-hint {
       font-size: 10px;
-      color: rgba(255, 255, 255, 0.7);
+      color: rgba(255, 255, 255, 0.62);
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
       position: absolute;
       pointer-events: none;
       white-space: nowrap;
@@ -218,17 +260,32 @@
 </head>
 <body class="edge-right collapsed" id="floatBody">
   <!-- 边缘触发条：始终可见，拖动把手（方向随贴边位置自动变化） -->
-  <div class="trigger-bar" id="triggerBar" title="随机壁纸（拖动可移动窗口）"><span class="arrow">»</span></div>
+  <div class="trigger-bar" id="triggerBar" title="随机壁纸（悬停展开，拖动可移动）">
+    <span class="arrow"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5 8 6l-3.5 3.5"/></svg></span>
+  </div>
   <div class="drag-hint" id="dragHint">拖动移动</div>
 
   <div class="content">
-    <div class="btn-group">
-      <button class="like" onclick="likeImage()">❤️ 喜欢</button>
-      <button class="dislike" onclick="dislikeImage()">👎 不喜欢</button>
-      <button class="next" onclick="nextWallpaper()">⏭️ 下一个</button>
-      <button class="settings" onclick="openSettings()">⚙️ 设置</button>
+    <div class="panel-title">DRIFTWALL</div>
+    <div class="actions">
+      <button class="action like" onclick="likeImage()" title="喜欢这张壁纸">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3 4.7 13a4.8 4.8 0 0 1 6.8-6.8l.5.5.5-.5a4.8 4.8 0 0 1 6.8 6.8L12 20.3z"/></svg>
+        <span>喜欢</span>
+      </button>
+      <button class="action dislike" onclick="dislikeImage()" title="不喜欢这张壁纸">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3 4.7 13a4.8 4.8 0 0 1 6.8-6.8l.5.5.5-.5a4.8 4.8 0 0 1 6.8 6.8L12 20.3z"/><path d="M5 5 19 19"/></svg>
+        <span>不喜欢</span>
+      </button>
+      <button class="action next" onclick="nextWallpaper()" title="换一张壁纸">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5 15 12 6 19V5z"/><path d="M18 5v14"/></svg>
+        <span>换一张</span>
+      </button>
+      <button class="action settings" onclick="openSettings()" title="打开设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2"/><circle cx="16" cy="17" r="2.2"/></svg>
+        <span>设置</span>
+      </button>
     </div>
-    <div class="hint" id="floatHint">移开自动隐藏</div>
+    <div class="hint" id="floatHint">移开自动收起</div>
   </div>
 
   <script>
@@ -353,15 +410,14 @@
     function applyTheme(theme) {
       if (!theme) return;
       document.documentElement.style.setProperty('--bg-color', theme.bgColor || 'rgba(255, 255, 255, 0.9)');
-      document.documentElement.style.setProperty('--main-color', theme.mainColor || '#007acc');
       document.documentElement.style.setProperty('--text-color', theme.textColor || '#333333');
       document.documentElement.style.setProperty('--text-secondary', theme.textSecondary || '#666666');
       document.documentElement.style.setProperty('--border-color', theme.borderColor || '#dddddd');
-      document.documentElement.style.setProperty('--btn-like', theme.btnLike || '#4caf50');
-      document.documentElement.style.setProperty('--btn-dislike', theme.btnDislike || '#f44336');
-      document.documentElement.style.setProperty('--btn-settings', theme.btnSettings || '#2196f3');
-      document.documentElement.style.setProperty('--btn-next', theme.btnNext || '#ff9800');
-      document.documentElement.style.setProperty('--radius', theme.borderRadius || '10px');
+      document.documentElement.style.setProperty('--btn-like', theme.btnLike || '#7ea88b');
+      document.documentElement.style.setProperty('--btn-dislike', theme.btnDislike || '#b97b74');
+      document.documentElement.style.setProperty('--btn-settings', theme.btnSettings || '#8498ae');
+      document.documentElement.style.setProperty('--btn-next', theme.btnNext || '#b89a68');
+      document.documentElement.style.setProperty('--radius', theme.borderRadius || '12px');
       hideDelay = parseInt(theme.hideDelay) || 1500;
 
       // 贴边方向：优先用已保存的方向，随后 maybeCorrectEdge() 会按真实坐标校正
@@ -396,8 +452,9 @@
       renderClass();
     }
 
-    // 鼠标移入整个悬浮窗 -> 展开
-    floatBody.addEventListener('mouseenter', () => setExpanded(true));
+    // 只在鼠标碰到可见的触发条时展开；
+    // 收起状态下 body 为 pointer-events:none，原来面板所在的隐形区域不会误触发
+    triggerBar.addEventListener('mouseenter', () => setExpanded(true));
     // 鼠标移出整个悬浮窗 -> 延时收回
     floatBody.addEventListener('mouseleave', () => {
       if (hideTimer) clearTimeout(hideTimer);
@@ -489,7 +546,7 @@
     window.addEventListener('blur', endDrag);
 
     // ---------- 喜欢 / 不喜欢 ----------
-    const DEFAULT_HINT = '移开自动隐藏';
+    const DEFAULT_HINT = '移开自动收起';
     const hintEl = document.getElementById('floatHint');
     let ratingBusy = false;
     let hintTimer = null;

@@ -322,3 +322,39 @@ ADR 与代码不一致：ADR-008 描述的能力未实现；ADR-010 写了开机
 - 便携版（portable exe）实跑：登录项指向便携 exe、开机经 NSIS 外壳带 `--hidden` 参数转发
 - 真实重启电脑后的开机拉起流程；Windows 10 实机
 - 升级换名后旧启动项自动注销的分支（代码已处理，未构造复现）
+
+---
+
+## 1.5.0 — 悬浮面板收起 bug 与界面重做
+
+> 状态：已实现并完成打包验证（2026-12-06）。视觉改动以人工目检为主，未做多主题全覆盖截图回归。
+
+### 现象
+1. 悬浮窗贴边并收起后，鼠标移到"展开前面板所在的隐形区域"（没有碰到收起后那条窄边），四个按钮的面板仍会弹出。
+2. 悬浮面板用四个高饱和色块 + emoji 按钮，观感偏模板化；设置窗口是清一色白底卡片 + 蓝色整块导航，且顶部还挂着 File / Edit / View / Window / Help 这些对本项目无用的原生菜单。
+
+### 根因
+- 悬浮窗始终是 100×180 的透明窗口，收起时只把 `.content` 设为透明，但 `body` 仍然接收 `mouseenter`，所以隐形区域内任意位置都会触发展开。
+- Electron 默认应用菜单未显式关闭。
+
+### 改动文件
+- `renderer/float.html`
+  - 收起时 `body` 设为 `pointer-events: none`，只有可见触发条接收鼠标；展开监听从 `body` 改到 `triggerBar`，展开后恢复 `pointer-events: auto` 以保留移开自动收起
+  - 面板改为中性深灰 + 细线 + SVG 线性图标，主题色只用于悬停细线与图标着色，不再铺满按钮
+  - 触发条换成朝展开方向的细箭头，去掉 `»`
+- `main.js`
+  - `app.whenReady()` 开头 `Menu.setApplicationMenu(null)`，移除默认菜单栏
+  - 悬浮按钮默认强调色改为低饱和配色
+- `renderer/index.html` + `renderer/app.js`
+  - 设置窗口重做：深色侧栏 + 编号导航 + 编辑式页头 + 轻阴影卡片；表单 / 按钮 / 折叠面板 / 消息提示统一细节
+  - 主题色派生侧栏强调色，换主题时保持协调；默认强调色同步调整
+- `docs/CHANGELOG.md`：补充本节
+
+### 验证方式
+- `npm test`：18/18 通过；`node --check` 通过 `main.js` / `renderer/app.js` / `preload.js`
+- 独立 Electron 窗口渲染 + `elementFromPoint` 命中测试：隐形区域不触发展开、触发条悬停正常展开；新面板与设置页截图人工目检正常
+- 打包产物：`npm run pack` 生成 `Driftwall-1.5.0-portable.exe`
+
+### 未验证项
+- 多主题（dark / green / pink / custom）下侧栏强调色对比度的实机截图回归
+- Windows 10 实机、125% / 150% 缩放下的排版

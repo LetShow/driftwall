@@ -2202,9 +2202,9 @@ ipcMain.handle("get-theme", () => {
     borderColor: getSetting("theme_border_color", "#dddddd"),
     preset: getSetting("theme_preset", "default"),
     // 悬浮按钮颜色
-    btnLike: getSetting("theme_btn_like", "#4caf50"),
-    btnDislike: getSetting("theme_btn_dislike", "#f44336"),
-    btnSettings: getSetting("theme_btn_settings", "#2196f3"),
+    btnLike: getSetting("theme_btn_like", "#7ea88b"),
+    btnDislike: getSetting("theme_btn_dislike", "#b97b74"),
+    btnSettings: getSetting("theme_btn_settings", "#8498ae"),
     borderRadius: getSetting("theme_border_radius", "16px"),
     position: getSetting("float_position", "right-top"),
     hideDelay: parseInt(getSetting("float_hide_delay", "1500")),
@@ -2653,6 +2653,8 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    // 项目用不到 Electron 默认的 File / Edit / View / Window / Help 菜单，直接移除
+    Menu.setApplicationMenu(null);
     await initDatabase();
     loadPreloadConfig();
     // 开机自启（--hidden）：只驻留托盘和悬浮按钮，不弹设置窗口
