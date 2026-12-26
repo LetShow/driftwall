@@ -358,3 +358,119 @@ ADR 与代码不一致：ADR-008 描述的能力未实现；ADR-010 写了开机
 ### 未验证项
 - 多主题（dark / green / pink / custom）下侧栏强调色对比度的实机截图回归
 - Windows 10 实机、125% / 150% 缩放下的排版
+
+---
+
+## 1.6.0 — 开始菜单快捷方式与数据库容错
+
+> 状态：已实现并完成本机实跑验证（2026-12-25）。
+
+### 现象
+1. 开机自启注册表项存在，但指向旧版 `Driftwall-1.4.0-portable.exe`，且 `dist/db/wallpaper.db` 被写成全零文件，程序启动即因 `Error: file is not a database` 崩溃；加上 `--hidden` 无窗口，用户既看不到程序也找不到入口。
+2. 便携版没有安装程序，开始菜单里没有 Driftwall，用户无法搜索启动。
+
+### 根因
+- `saveDatabase()` 直接 `fs.writeFileSync` 覆盖主库，写入中断会把数据库留成损坏文件；`initDatabase()` 未校验文件，损坏后抛出未捕获异常直接终止启动。
+- 便携版本身不注册开始菜单快捷方式，旧版只做了登录项。
+
+### 改动文件
+- `main.js`
+  - `SCHEMA_SQL` / `openDatabaseFile()` / `initDatabase()`：校验 SQLite 文件头与建表，主库损坏时自动回退 `.bak`，都不可用则隔离损坏文件并重建，不再静默崩溃
+  - `saveDatabase()`：改为「写 `.tmp` → 备份旧库为 `.bak` → 原子替换」三步写入
+  - 新增 `startMenuShortcutPath()` / `startMenuShortcutTarget()` / `applyStartMenuShortcut()`：用 `shell.writeShortcutLink` 在当前用户开始菜单创建/更新/删除 `Driftwall.lnk`，指向用户实际双击的 exe，不带 `--hidden`
+  - `set-setting` 与启动流程同步调用 `applyStartMenuShortcut()`；`applyAutoStart()` 关闭时也清理失效的 `auto_start_path`
+- `renderer/index.html`：「开机启动」卡片新增 `start_menu_shortcut` 复选框与说明
+- `renderer/app.js`：`SETTINGS_KEYS` 加入 `start_menu_shortcut`
+- `README.md` / `ADR-001-技术选型.md` / `docs/CHANGELOG.md`：同步说明
+- `package.json`：版本升至 1.6.0
+
+### 验证方式
+- `node --check main.js` / `node --check preload.js` / `node --check renderer/app.js`、`npm test` 全过
+- `npm run pack` 生成 `Driftwall-1.6.0-portable.exe`，实跑确认：
+  - 损坏数据库自动隔离并从备份恢复，程序正常驻留托盘与悬浮按钮
+  - 勾选 `start_menu_shortcut` 后 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Driftwall.lnk` 生成且目标正确，取消勾选后删除
+  - 开启 `auto_start` 后注册表登录项更新为新版 exe + `--hidden`
+
+### 未验证项
+- Windows 10 实机、非管理员多点登录场景下的开始菜单路径
+- 真实重启电脑后的开机拉起流程
+
+---
+
+## 1.7.0 — 浏览壁纸（缩略图 / 批量删除 / 打开目录）
+
+> 状态：已实现并完成本机实跑验证（2026-12-25）。
+
+### 现象
+用户无法在设置界面直接查看已生成的壁纸，只能到资源管理器里手动翻目录、删图。
+
+### 改动文件
+- `main.js`
+  - 新增图库 IPC：`list-wallpapers`（按修改时间倒序列出 `image_dir` 下的图片）、`get-wallpaper-thumbnail`（用 `nativeImage.resize` 生成 260px 缩略图并缓存，避免把 4K 原图传给渲染进程）、`open-wallpaper-dir`、`delete-wallpapers`
+  - 删除时限定路径在图片目录内，跳过当前桌面正在使用的壁纸，并同步删除 `images` 表记录
+- `preload.js`：暴露 `listWallpapers` / `getWallpaperThumbnail` / `openWallpaperDir` / `deleteWallpapers`
+- `renderer/index.html`：侧栏新增「07 浏览壁纸」菜单与缩略图网格、工具栏（刷新 / 全选 / 取消全选 / 打开目录 / 删除所选）
+- `renderer/app.js`：图库加载、缩略图并发加载与选择态维护、删除确认与结果提示
+- `README.md` / `docs/CHANGELOG.md` / `package.json`（版本升至 1.7.0）
+
+### 验证方式
+- `node --check` 三个脚本、`npm test` 18 项全过
+- `npm run pack` 生成 `Driftwall-1.7.0-portable.exe`，实跑确认缩略图加载、打开目录、批量删除与数据库同步
+
+### 未验证项
+- 自定义 `image_dir` 指向网络盘或大量图片（数百张）时的首屏加载耗时
+
+---
+
+## 1.8.0 — 大图预览、关键词检索、吸顶工具栏与收藏夹
+
+> 状态：已实现并完成本机实跑验证（2026-12-25）。
+
+### 现象
+1. 缩略图太小，看不清壁纸细节。
+2. 列表滚动到底部后，全选/删除按钮滚出视野，选中后还得滚回顶部操作。
+3. 想按 AI 生成时的关键词筛掉一类图片，但图片卡片上看不到关键词，也没有检索入口。
+4. 好看的壁纸会随保留期或批量删除被清掉，希望能收藏起来永久保留并分类管理。
+
+### 改动文件
+- `main.js`
+  - `SCHEMA_SQL` 新增 `favorite_albums`（相册）与 `favorite_items`（相册-图片路径）两张表
+  - `list-wallpapers` 关联 `images` 表返回 `keywords` / `prompt` / `status` / `albumIds`；`get-wallpaper-thumbnail` 支持指定宽度的悬停大图预览（1000px，独立缓存限 30 张）
+  - 新增收藏夹 IPC：`list-albums` / `create-album` / `update-album` / `delete-album` / `list-album-images` / `add-favorite` / `remove-favorite`；相册仅维护收藏关系，删相册不动磁盘文件
+  - 收藏图片受保护：`runStorageCleanup`（过期图片与临时文件）与 `delete-wallpapers` 均跳过已收藏路径；收藏夹视图里显式「从磁盘删除」才允许删除（`allowFavorite`）
+  - 删除图片时同步清理 `favorite_items`；读取相册时清理已不存在的悬空记录
+- `preload.js`：暴露收藏夹与宽度参数相关 IPC
+- `renderer/index.html`：吸顶工具栏、关键词标签与搜索框、悬停大图预览层、★ 收藏按钮、底部「★ 收藏夹」入口、收藏夹视图与新建/编辑/收藏选择弹窗
+- `renderer/app.js`：悬停延迟预览、关键词多条件筛选与点击标签筛选、跨筛选保持勾选、收藏夹相册增删改查与图片移出/删除
+- `README.md` / `docs/CHANGELOG.md` / `package.json`（版本升至 1.8.0）
+
+### 验证方式
+- `node --check` 三个脚本、`npm test` 18 项全过
+- `npm run pack` 生成 `Driftwall-1.8.0-portable.exe`，CDP 实跑确认：悬停大图、吸顶工具栏、关键词筛选与标签点击、收藏保护、新建/重命名/删除相册、图片收藏与移出
+
+### 未验证项
+- 单收藏夹内图片数量极大（数百张）时的加载耗时
+- 中英文混合关键词模糊匹配的分词效果（当前为子串匹配）
+
+---
+
+## 1.8.0 修订 — 收藏交互重构（一键收藏 + 独立收藏夹页）
+
+> 2026-12-26，针对「收藏要点两次选分类、查看收藏难找、从收藏夹返回图片目录无效」的反馈重做整个流程。
+
+### 新交互
+1. **一键收藏**：卡片右上角 ☆ 直接收藏到默认「我的收藏」，不再弹窗选分类；已收藏显示 ★，再点一次取消收藏（保留磁盘文件）。
+2. **入口醒目**：侧边栏新增独立「08 ★ 收藏夹」导航并显示收藏总数角标；「浏览壁纸」工具栏也有「★ 收藏夹」直达按钮。
+3. **默认看到全部收藏**：进入收藏夹页即显示「全部收藏」，顶部胶囊分类标签（全部收藏 / 各分类 / + 新建分类）一键切换，不用先点进某个相册。
+4. **返回可靠**：收藏夹页工具栏「← 返回浏览壁纸」与侧边栏「07 浏览壁纸」统一走 `showPage()`，同步导航高亮、页面切换、滚动复位与图库刷新。
+5. **分类管理**：在收藏夹页可新建/重命名/删除分类；勾选图片后「加入分类…」可归类到多个分类（保留原分类），「移出收藏」只删收藏关系，「从磁盘删除」需二次确认。默认收藏夹不允许删除（可重命名），保证一键收藏始终可用。
+
+### 改动文件
+- `main.js`：`ensureDefaultAlbum()` 自动创建并记住默认收藏夹 ID（`default_favorite_album_id`），`add-favorite` 未指定相册时写入默认相册；禁止删除默认收藏夹
+- `renderer/index.html`：新增「08 ★ 收藏夹」独立页面、分类标签栏、收藏角标、归类弹窗；移除收藏选择弹窗与嵌套视图
+- `renderer/app.js`：`showPage()` 统一切页；`toggleFavorite()` 一键收藏/取消；`refreshCurrentView()` 浏览壁纸与收藏夹共用一份目录数据（含 `albumIds`）；`openAssignModal()` 图片归类
+- `README.md` / `docs/CHANGELOG.md`
+
+### 验证方式
+- `node --check main.js / preload.js / renderer/app.js`、HTML 结构核验（单 head/body/style/script、8 个页面）
+- `npm run pack` 后 CDP 实跑：一键收藏与取消、侧边栏/工具栏互跳、默认全部收藏展示、新建/重命名/删除分类、勾选图片加入分类、返回浏览壁纸 17 张卡片正常

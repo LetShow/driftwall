@@ -135,55 +135,129 @@ function dbExec(sql, params = []) {
   stmt.free();
 }
 
+// 无论新旧数据库都执行建表：老版本数据库升级时需要补上新增的表/字段
+const SCHEMA_SQL = `
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    );
+    CREATE TABLE IF NOT EXISTS images (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      path TEXT UNIQUE,
+      prompt TEXT,
+      keywords TEXT,
+      status TEXT DEFAULT 'normal',
+      weight INTEGER DEFAULT 100,
+      created_at TEXT,
+      last_shown TEXT
+    );
+    CREATE TABLE IF NOT EXISTS keywords (
+      keyword TEXT PRIMARY KEY,
+      score INTEGER DEFAULT 0,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS api_usage (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      role TEXT NOT NULL,
+      timestamp TEXT NOT NULL,
+      status TEXT DEFAULT 'success',
+      error_message TEXT
+    );
+    CREATE TABLE IF NOT EXISTS favorite_albums (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT DEFAULT '',
+      created_at TEXT,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS favorite_items (
+      album_id INTEGER NOT NULL,
+      path TEXT NOT NULL,
+      created_at TEXT,
+      PRIMARY KEY (album_id, path)
+    );
+  `;
+
+const dbBackupPath = dbPath + ".bak";
+
+// 校验文件头并执行一次建表，任一环节失败都视为数据库损坏
+function openDatabaseFile(SQL, filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  const fileBuffer = fs.readFileSync(filePath);
+  if (
+    fileBuffer.length < 16 ||
+    fileBuffer.subarray(0, 16).toString("latin1") !== "SQLite format 3\0"
+  ) {
+    throw new Error("文件头不是 SQLite 格式");
+  }
+  const candidate = new SQL.Database(fileBuffer);
+  candidate.run(SCHEMA_SQL);
+  return candidate;
+}
+
 // 初始化 SQLite（sql.js 是纯 JS，需要异步加载 wasm）
+// 主库写坏时自动回退到 .bak；两者都不可用则隔离损坏文件并重建，避免程序静默起不来
 async function initDatabase() {
   const SQL = await initSqlJs({
     locateFile: (file) =>
       path.join(__dirname, "node_modules", "sql.js", "dist", file),
   });
 
-  if (fs.existsSync(dbPath)) {
-    const fileBuffer = fs.readFileSync(dbPath);
-    db = new SQL.Database(fileBuffer);
-    console.log("[DB] 打开现有数据库:", dbPath);
-  } else {
-    db = new SQL.Database();
-    console.log("[DB] 创建新数据库:", dbPath);
+  for (const filePath of [dbPath, dbBackupPath]) {
+    try {
+      db = openDatabaseFile(SQL, filePath);
+      if (db) {
+        console.log("[DB] 打开现有数据库:", filePath);
+        break;
+      }
+    } catch (e) {
+      console.error("[DB] 数据库无法打开，跳过:", filePath, e.message);
+    }
   }
 
-  // 无论新旧数据库都执行建表：老版本数据库升级时需要补上新增的表/字段
-  db.run(`
-      CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY,
-        value TEXT
-      );
-      CREATE TABLE IF NOT EXISTS images (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        path TEXT UNIQUE,
-        prompt TEXT,
-        keywords TEXT,
-        status TEXT DEFAULT 'normal',
-        weight INTEGER DEFAULT 100,
-        created_at TEXT,
-        last_shown TEXT
-      );
-      CREATE TABLE IF NOT EXISTS keywords (
-        keyword TEXT PRIMARY KEY,
-        score INTEGER DEFAULT 0,
-        updated_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS api_usage (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        role TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        status TEXT DEFAULT 'success',
-        error_message TEXT
-      );
-    `);
+  if (!db) {
+    if (fs.existsSync(dbPath)) {
+      const broken = path.join(dbDir, `wallpaper.db.corrupt-${Date.now()}`);
+      try {
+        fs.renameSync(dbPath, broken);
+        console.warn("[DB] 已隔离损坏的数据库:", broken);
+      } catch (e) {
+        console.error("[DB] 隔离损坏数据库失败:", e.message);
+      }
+    }
+    db = new SQL.Database();
+    db.run(SCHEMA_SQL);
+    console.log("[DB] 创建新数据库:", dbPath);
+  }
 
   dbReady = true;
   migrateApiProfiles();
   cleanApiUsage();
+  ensureDefaultAlbum();
+}
+
+// 一键收藏的默认目标相册：首次启动自动建「我的收藏」，之后即便重命名也用 ID 定位
+const DEFAULT_ALBUM_NAME = "我的收藏";
+const DEFAULT_ALBUM_SETTING_KEY = "default_favorite_album_id";
+
+function ensureDefaultAlbum() {
+  const savedId = Number(getSetting(DEFAULT_ALBUM_SETTING_KEY));
+  if (savedId && getAlbumById(savedId)) return getAlbumById(savedId);
+  let album = dbQuery("SELECT * FROM favorite_albums WHERE name = ?", [DEFAULT_ALBUM_NAME]);
+  if (!album) {
+    const now = new Date().toISOString();
+    dbExec(
+      "INSERT INTO favorite_albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+      [DEFAULT_ALBUM_NAME, "点壁纸右上角 ★ 即可快速收藏到这里", now, now],
+    );
+    album = getAlbumById(dbQuery("SELECT last_insert_rowid() AS id").id);
+  }
+  setSetting(DEFAULT_ALBUM_SETTING_KEY, String(album.id));
+  return album;
+}
+
+function getDefaultAlbumId() {
+  return ensureDefaultAlbum().id;
 }
 
 // 把旧版的四个接口字段迁移成两个 Profile（ADR-011）。
@@ -227,15 +301,25 @@ function migrateApiProfiles() {
   }
 }
 
-// 持久化数据库到文件
+// 持久化数据库到文件：先写临时文件、保留上一份完好备份，再原子替换，
+// 避免写入中途被强杀时把 wallpaper.db 截成半截/全零导致下次启动崩溃
 function saveDatabase() {
   if (!db || !dbReady) return;
+  const tmpPath = dbPath + ".tmp";
   try {
-    const data = db.export();
-    fs.writeFileSync(dbPath, Buffer.from(data));
+    fs.writeFileSync(tmpPath, Buffer.from(db.export()));
+    if (fs.existsSync(dbPath)) {
+      fs.renameSync(dbPath, dbBackupPath);
+    }
+    fs.renameSync(tmpPath, dbPath);
     console.log("[DB] 数据库已保存到:", dbPath);
   } catch (e) {
     console.error("[DB] 保存数据库失败:", e.message);
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch (_) {
+      // 清理失败忽略
+    }
   }
 }
 
@@ -276,17 +360,75 @@ function applyAutoStart() {
   const enabled = getSetting("auto_start") === "true";
   const target = autoStartTarget();
   try {
-    app.setLoginItemSettings({ openAtLogin: enabled, path: target.path, args: target.args });
-    // 便携版文件名带版本号（Driftwall-1.4.0-portable.exe），升级换名后旧启动项会失效，
-    // 顺手注销上次记录的路径，避免注册表里留下指向旧文件的残留
+    // 便携版文件名带版本号（Driftwall-1.6.0-portable.exe），升级换名后旧启动项会失效。
+    // Windows 登录项按应用名唯一，必须先注销旧路径、再注册新路径；
+    // 反序会让注销操作把刚刚写好的新登录项一并删掉。
     const prevPath = getSetting("auto_start_path");
     if (prevPath && prevPath !== target.path) {
       app.setLoginItemSettings({ openAtLogin: false, path: prevPath, args: target.args });
     }
+    app.setLoginItemSettings({ openAtLogin: enabled, path: target.path, args: target.args });
     if (enabled) setSetting("auto_start_path", target.path);
     console.log(`[自启] 开机自启已${enabled ? "开启" : "关闭"}，登录项: ${target.path}`);
   } catch (e) {
     console.error("[自启] 设置登录项失败:", e.message);
+  }
+}
+
+// ==================== 开始菜单快捷方式 ====================
+// 设置项 start_menu_shortcut（"true" 创建，其余删除，默认关闭），与 auto_start 同卡片。
+// 便携版没有安装器，开始菜单里不会出现 Driftwall；由程序按用户选择写入当前用户的
+// 「开始菜单 → 所有程序」目录（无需管理员权限），指向用户实际双击的 exe。
+// 快捷方式不带 --hidden：从开始菜单打开时正常显示设置窗口。
+function startMenuShortcutPath() {
+  return path.join(
+    app.getPath("appData"),
+    "Microsoft",
+    "Windows",
+    "Start Menu",
+    "Programs",
+    "Driftwall.lnk",
+  );
+}
+
+function startMenuShortcutTarget() {
+  if (!app.isPackaged) {
+    return { path: process.execPath, args: `"${app.getAppPath()}"` };
+  }
+  const exe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+  return { path: exe, args: "" };
+}
+
+function applyStartMenuShortcut() {
+  if (!dbReady || process.platform !== "win32") return;
+  const enabled = getSetting("start_menu_shortcut") === "true";
+  const shortcutPath = startMenuShortcutPath();
+  try {
+    if (enabled) {
+      const target = startMenuShortcutTarget();
+      fs.mkdirSync(path.dirname(shortcutPath), { recursive: true });
+      const localIcon = path.join(__dirname, "build", "icon.ico");
+      // 打包后的 __dirname 在 asar 内，Windows 快捷方式无法直接读 asar 里的图标，
+      // 此时用 exe 自带图标；开发模式用 build/icon.ico
+      const icon = !app.isPackaged && fs.existsSync(localIcon) ? localIcon : target.path;
+      // Electron 的 replace 要求文件已存在，首次创建必须用 create
+      const operation = fs.existsSync(shortcutPath) ? "replace" : "create";
+      const ok = shell.writeShortcutLink(shortcutPath, operation, {
+        target: target.path,
+        args: target.args,
+        cwd: path.dirname(target.path),
+        description: "Driftwall · AI 随机壁纸",
+        icon,
+        iconIndex: 0,
+      });
+      if (!ok) throw new Error("writeShortcutLink 返回 false");
+      console.log(`[快捷方式] 已创建开始菜单快捷方式: ${shortcutPath} -> ${target.path}`);
+    } else if (fs.existsSync(shortcutPath)) {
+      fs.unlinkSync(shortcutPath);
+      console.log(`[快捷方式] 已删除开始菜单快捷方式: ${shortcutPath}`);
+    }
+  } catch (e) {
+    console.error("[快捷方式] 设置开始菜单快捷方式失败:", e.message);
   }
 }
 
@@ -1084,7 +1226,7 @@ async function initCurrentImage() {
 }
 
 // 临时文件清理：超过 temp_clean_interval 天的 temp 文件删除，并清掉对应记录
-function cleanTempFiles() {
+function cleanTempFiles(protectedPaths = new Set()) {
   const days = parseInt(getSetting("temp_clean_interval", "7")) || 0;
   if (days <= 0) return; // 0 = 从不清理
   const tempDir = path.join(dataRoot, "temp");
@@ -1096,7 +1238,7 @@ function cleanTempFiles() {
     const p = path.join(tempDir, name);
     try {
       const st = fs.statSync(p);
-      if (!st.isFile() || st.mtimeMs >= cutoff) continue;
+      if (!st.isFile() || st.mtimeMs >= cutoff || protectedPaths.has(p.toLowerCase())) continue;
       fs.unlinkSync(p);
       dbExec("DELETE FROM images WHERE path = ?", [p]);
       removed++;
@@ -1210,14 +1352,18 @@ function cleanExpiredImages(protectedPaths) {
 }
 
 // 存储清理入口：临时文件 + 过期图片。定时器和设置页手动触发共用，加锁防重入
+// 收藏夹内的图片同样受保护，不会被自动清理误删
 let storageCleanupRunning = false;
 async function runStorageCleanup() {
   if (storageCleanupRunning) return 0;
   storageCleanupRunning = true;
   try {
-    cleanTempFiles();
+    const favoritePaths = getFavoritePaths();
+    cleanTempFiles(favoritePaths);
     if (getMaxAgeDays() <= 0) return 0;
-    return cleanExpiredImages(await getProtectedWallpaperPaths());
+    return cleanExpiredImages(
+      new Set([...(await getProtectedWallpaperPaths()), ...favoritePaths]),
+    );
   } catch (e) {
     console.error("[过期清理] 清理失败:", e.message);
     return 0;
@@ -1230,6 +1376,459 @@ async function runStorageCleanup() {
 ipcMain.handle("cleanup-images", async () => {
   const removed = await runStorageCleanup();
   return { success: true, removed };
+});
+
+// ==================== 浏览壁纸（图库）与收藏夹 ====================
+// 读取当前图片保存目录（image_dir，默认 dataRoot/images）里的壁纸文件，
+// 由主进程生成缩略图/大图预览避免把 4K 原图直接塞进渲染进程；
+// 关联 images 表把 AI 生成时的关键词、提示词带出来，支持按关键词检索批量删除。
+// 收藏夹采用「相册(album) + 图片路径(item)」两层表，收藏的图片受保护，
+// 不会被过期清理和图库批量删除误删。
+const GALLERY_IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp"]);
+const thumbCache = new Map();
+
+function getImageSaveDir() {
+  return getSetting("image_dir") || path.join(dataRoot, "images");
+}
+
+function isInsideDir(filePath, dir) {
+  const rel = path.relative(path.resolve(dir), path.resolve(filePath));
+  return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isGalleryImage(filePath) {
+  return GALLERY_IMAGE_EXT.has(path.extname(filePath).toLowerCase());
+}
+
+// 所有被收藏过的图片路径（小写）；受保护，不参与自动/批量删除
+function getFavoritePaths() {
+  const set = new Set();
+  if (!dbReady) return set;
+  for (const row of dbQueryAll("SELECT path FROM favorite_items")) {
+    const key = String(row.path || "").trim().toLowerCase();
+    if (key) set.add(key);
+  }
+  return set;
+}
+
+function parseKeywords(json) {
+  try {
+    const arr = JSON.parse(json || "[]");
+    return Array.isArray(arr)
+      ? arr.filter((k) => typeof k === "string" && k.trim())
+      : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function getImageRecordsByPath() {
+  const map = new Map();
+  if (!dbReady) return map;
+  for (const row of dbQueryAll("SELECT id, path, keywords, prompt, status FROM images")) {
+    const key = String(row.path || "").trim().toLowerCase();
+    if (key) map.set(key, row);
+  }
+  return map;
+}
+
+function getAlbumIdsByPath() {
+  const map = new Map();
+  if (!dbReady) return map;
+  for (const row of dbQueryAll("SELECT album_id, path FROM favorite_items")) {
+    const key = String(row.path || "").trim().toLowerCase();
+    if (!key) continue;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(row.album_id);
+  }
+  return map;
+}
+
+function listImageDirEntries() {
+  const dir = getImageSaveDir();
+  if (!fs.existsSync(dir)) return { dir, exists: false, entries: [] };
+  const entries = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && isGalleryImage(entry.name))
+    .map((entry) => ({
+      name: entry.name,
+      stat: fs.statSync(path.join(dir, entry.name)),
+    }))
+    .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  return { dir, exists: true, entries };
+}
+
+function toGalleryFile(entry, imageMap, albumMap) {
+  const full = path.join(getImageSaveDir(), entry.name);
+  const key = full.toLowerCase();
+  const rec = imageMap.get(key);
+  return {
+    name: entry.name,
+    path: full,
+    size: entry.stat.size,
+    mtime: entry.stat.mtimeMs,
+    imageId: rec ? rec.id : null,
+    keywords: rec ? parseKeywords(rec.keywords) : [],
+    prompt: rec ? rec.prompt || "" : "",
+    status: rec ? rec.status : "normal",
+    albumIds: albumMap.get(key) || [],
+  };
+}
+
+ipcMain.handle("list-wallpapers", () => {
+  try {
+    const { dir, exists, entries } = listImageDirEntries();
+    const imageMap = getImageRecordsByPath();
+    const albumMap = getAlbumIdsByPath();
+    return {
+      success: true,
+      dir,
+      exists,
+      files: entries.map((entry) => toGalleryFile(entry, imageMap, albumMap)),
+    };
+  } catch (e) {
+    console.error("[图库] 读取目录失败:", e.message);
+    return { success: false, dir: getImageSaveDir(), error: e.message, files: [] };
+  }
+});
+
+ipcMain.handle("get-wallpaper-thumbnail", (event, filePath, width) => {
+  try {
+    const dir = getImageSaveDir();
+    if (
+      typeof filePath !== "string" ||
+      !isInsideDir(filePath, dir) ||
+      !isGalleryImage(filePath) ||
+      !fs.existsSync(filePath)
+    ) {
+      return { success: false };
+    }
+    const size = Math.min(1400, Math.max(120, Math.round(Number(width) || 260)));
+    const stat = fs.statSync(filePath);
+    const key = `${filePath}|${stat.mtimeMs}|${stat.size}|${size}`;
+    if (thumbCache.has(key)) return { success: true, dataUrl: thumbCache.get(key) };
+    const img = nativeImage.createFromPath(filePath);
+    if (img.isEmpty()) return { success: false };
+    const dataUrl = img.resize({ width: size, quality: "good" }).toDataURL();
+    // 大图预览占用内存较多，单独限制缓存条数，避免长时间使用内存膨胀
+    const limit = size > 400 ? 30 : 200;
+    if (thumbCache.size >= limit) {
+      // 优先淘汰最早的旧缓存
+      for (const k of thumbCache.keys()) {
+        thumbCache.delete(k);
+        if (thumbCache.size < limit) break;
+      }
+    }
+    thumbCache.set(key, dataUrl);
+    return { success: true, dataUrl };
+  } catch (e) {
+    console.error("[图库] 生成缩略图失败:", filePath, e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle("open-wallpaper-dir", async () => {
+  const dir = getImageSaveDir();
+  try {
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const err = await shell.openPath(dir);
+    if (err) throw new Error(err);
+    return { success: true, path: dir };
+  } catch (e) {
+    console.error("[图库] 打开目录失败:", e.message);
+    return { success: false, error: e.message, path: dir };
+  }
+});
+
+// allowFavorite=true 仅在收藏夹视图里「从磁盘删除」时使用，属于用户二次确认后的显式操作
+ipcMain.handle("delete-wallpapers", async (event, paths, options = {}) => {
+  if (!Array.isArray(paths)) return { success: false, deleted: 0, error: "参数错误" };
+  const dir = getImageSaveDir();
+  const protectedPaths = await getProtectedWallpaperPaths();
+  const favoritePaths = options && options.allowFavorite ? new Set() : getFavoritePaths();
+  let deleted = 0;
+  let skipped = 0;
+  let favorited = 0;
+  let failed = 0;
+  const errors = [];
+  const seen = new Set();
+
+  for (const item of paths) {
+    if (typeof item !== "string" || seen.has(item)) continue;
+    seen.add(item);
+    const full = path.resolve(item);
+    const lower = full.toLowerCase();
+    if (!isInsideDir(item, dir) || !isGalleryImage(item)) {
+      skipped++;
+      continue;
+    }
+    if (favoritePaths.has(lower)) {
+      favorited++;
+      skipped++;
+      continue;
+    }
+    if (protectedPaths.has(lower) || protectedPaths.has(item.toLowerCase())) {
+      skipped++;
+      continue;
+    }
+    try {
+      if (!fs.existsSync(full)) {
+        skipped++;
+        continue;
+      }
+      fs.unlinkSync(full);
+      // 同步删掉数据库记录与收藏关系，避免自动换壁纸抽到已经不存在的文件
+      dbExec("DELETE FROM images WHERE LOWER(path) = LOWER(?)", [full]);
+      dbExec("DELETE FROM favorite_items WHERE LOWER(path) = LOWER(?)", [full]);
+      deleted++;
+    } catch (e) {
+      failed++;
+      errors.push(`${path.basename(item)}: ${e.message}`);
+      console.error("[图库] 删除图片失败:", item, e.message);
+    }
+  }
+  if (deleted > 0) saveDatabase();
+  return { success: failed === 0, deleted, skipped, favorited, failed, errors };
+});
+
+// ==================== 收藏夹 CRUD ====================
+function getAlbumById(id) {
+  if (!dbReady) return null;
+  return dbQuery("SELECT * FROM favorite_albums WHERE id = ?", [Number(id)]) || null;
+}
+
+function getAlbumCount(id) {
+  const row = dbQuery("SELECT COUNT(*) AS c FROM favorite_items WHERE album_id = ?", [
+    Number(id),
+  ]);
+  return row ? row.c : 0;
+}
+
+function normalizeAlbumName(name) {
+  return String(name || "").trim().slice(0, 60);
+}
+
+function validateAlbumName(name, excludeId = null) {
+  if (!name) return "请输入收藏夹名称";
+  const rows = dbQueryAll("SELECT id, name FROM favorite_albums");
+  if (
+    rows.some(
+      (a) =>
+        a.name.toLowerCase() === name.toLowerCase() && a.id !== Number(excludeId),
+    )
+  ) {
+    return "同名收藏夹已存在";
+  }
+  return null;
+}
+
+// 文件被外部删掉时清掉悬空收藏记录，保证收藏夹里只显示真实存在的图片
+function pruneMissingFavoriteItems() {
+  if (!dbReady) return;
+  let changed = false;
+  for (const row of dbQueryAll("SELECT album_id, path FROM favorite_items")) {
+    if (!row.path || !fs.existsSync(row.path)) {
+      dbExec("DELETE FROM favorite_items WHERE album_id = ? AND path = ?", [
+        row.album_id,
+        row.path,
+      ]);
+      changed = true;
+    }
+  }
+  if (changed) saveDatabase();
+}
+
+function albumPayload(album) {
+  return {
+    id: album.id,
+    name: album.name,
+    description: album.description || "",
+    created_at: album.created_at,
+    updated_at: album.updated_at,
+    count: getAlbumCount(album.id),
+  };
+}
+
+ipcMain.handle("list-albums", () => {
+  try {
+    pruneMissingFavoriteItems();
+    const albums = dbQueryAll(
+      "SELECT * FROM favorite_albums ORDER BY created_at DESC, id DESC",
+    ).map(albumPayload);
+    return { success: true, albums };
+  } catch (e) {
+    console.error("[收藏夹] 读取列表失败:", e.message);
+    return { success: false, error: e.message, albums: [] };
+  }
+});
+
+ipcMain.handle("create-album", (event, args = {}) => {
+  try {
+    const name = normalizeAlbumName(args.name);
+    const err = validateAlbumName(name);
+    if (err) return { success: false, error: err };
+    const now = new Date().toISOString();
+    dbExec(
+      "INSERT INTO favorite_albums (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+      [name, String(args.description || "").trim().slice(0, 200), now, now],
+    );
+    const id = dbQuery("SELECT last_insert_rowid() AS id").id;
+    saveDatabase();
+    return { success: true, album: albumPayload(getAlbumById(id)) };
+  } catch (e) {
+    console.error("[收藏夹] 新建失败:", e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle("update-album", (event, args = {}) => {
+  try {
+    const id = Number(args.id);
+    const album = getAlbumById(id);
+    if (!album) return { success: false, error: "收藏夹不存在" };
+    const name = normalizeAlbumName(args.name !== undefined ? args.name : album.name);
+    const err = validateAlbumName(name, id);
+    if (err) return { success: false, error: err };
+    const description =
+      args.description !== undefined
+        ? String(args.description).trim().slice(0, 200)
+        : album.description || "";
+    dbExec(
+      "UPDATE favorite_albums SET name = ?, description = ?, updated_at = ? WHERE id = ?",
+      [name, description, new Date().toISOString(), id],
+    );
+    saveDatabase();
+    return { success: true, album: albumPayload(getAlbumById(id)) };
+  } catch (e) {
+    console.error("[收藏夹] 修改失败:", e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle("delete-album", (event, id) => {
+  try {
+    const album = getAlbumById(id);
+    if (!album) return { success: false, error: "收藏夹不存在" };
+    if (Number(id) === getDefaultAlbumId()) {
+      return { success: false, error: "「一键收藏」默认收藏夹不能删除，可重命名或移出其中图片" };
+    }
+    // 只删收藏关系，不动磁盘上的壁纸文件
+    dbExec("DELETE FROM favorite_items WHERE album_id = ?", [album.id]);
+    dbExec("DELETE FROM favorite_albums WHERE id = ?", [album.id]);
+    saveDatabase();
+    return { success: true };
+  } catch (e) {
+    console.error("[收藏夹] 删除失败:", e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle("list-album-images", (event, id) => {
+  try {
+    const album = getAlbumById(id);
+    if (!album) return { success: false, error: "收藏夹不存在", files: [] };
+    pruneMissingFavoriteItems();
+    const { dir, entries } = listImageDirEntries();
+    const byName = new Map(entries.map((e) => [e.name.toLowerCase(), e]));
+    const imageMap = getImageRecordsByPath();
+    const albumMap = getAlbumIdsByPath();
+    const rows = dbQueryAll(
+      "SELECT path, created_at FROM favorite_items WHERE album_id = ? ORDER BY created_at DESC",
+      [album.id],
+    );
+    const files = [];
+    for (const row of rows) {
+      const full = path.resolve(row.path);
+      if (!isInsideDir(full, dir)) continue;
+      const entry = byName.get(path.basename(full).toLowerCase());
+      if (!entry) continue;
+      const file = toGalleryFile(entry, imageMap, albumMap);
+      file.favoritedAt = row.created_at;
+      files.push(file);
+    }
+    return { success: true, dir, album: albumPayload(album), files };
+  } catch (e) {
+    console.error("[收藏夹] 读取图片失败:", e.message);
+    return { success: false, error: e.message, files: [] };
+  }
+});
+
+ipcMain.handle("add-favorite", (event, args = {}) => {
+  try {
+    const paths = Array.isArray(args.paths) ? args.paths : [];
+    // 不指定相册时一键收藏到默认收藏夹，避免每次都要选分类
+    const explicitIds = (Array.isArray(args.albumIds) ? args.albumIds : [])
+      .map(Number)
+      .filter((id) => !!getAlbumById(id));
+    const albumIds = explicitIds.length ? explicitIds : [getDefaultAlbumId()];
+    const dir = getImageSaveDir();
+    const now = new Date().toISOString();
+    let added = 0;
+    let skipped = 0;
+    for (const item of paths) {
+      if (
+        typeof item !== "string" ||
+        !isInsideDir(item, dir) ||
+        !isGalleryImage(item) ||
+        !fs.existsSync(item)
+      ) {
+        skipped++;
+        continue;
+      }
+      const full = path.resolve(item);
+      for (const aid of albumIds) {
+        const exists = dbQuery(
+          "SELECT 1 FROM favorite_items WHERE album_id = ? AND LOWER(path) = LOWER(?)",
+          [aid, full],
+        );
+        if (exists) continue;
+        dbExec(
+          "INSERT INTO favorite_items (album_id, path, created_at) VALUES (?, ?, ?)",
+          [aid, full, now],
+        );
+        added++;
+      }
+    }
+    if (added > 0) {
+      dbExec(
+        `UPDATE favorite_albums SET updated_at = ? WHERE id IN (${albumIds.map(() => "?").join(",")})`,
+        [now, ...albumIds],
+      );
+      saveDatabase();
+    }
+    return { success: true, added, skipped };
+  } catch (e) {
+    console.error("[收藏夹] 添加图片失败:", e.message);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle("remove-favorite", (event, args = {}) => {
+  try {
+    const paths = Array.isArray(args.paths) ? args.paths : [];
+    const albumIds = Array.isArray(args.albumIds)
+      ? args.albumIds.map(Number).filter((id) => Number.isFinite(id))
+      : [];
+    for (const item of paths) {
+      if (typeof item !== "string") continue;
+      const full = path.resolve(item);
+      if (albumIds.length) {
+        for (const aid of albumIds) {
+          dbExec(
+            "DELETE FROM favorite_items WHERE album_id = ? AND LOWER(path) = LOWER(?)",
+            [aid, full],
+          );
+        }
+      } else {
+        dbExec("DELETE FROM favorite_items WHERE LOWER(path) = LOWER(?)", [full]);
+      }
+    }
+    saveDatabase();
+    return { success: true };
+  } catch (e) {
+    console.error("[收藏夹] 移出图片失败:", e.message);
+    return { success: false, error: e.message };
+  }
 });
 
 // ==================== 风格随机池：从源头保证壁纸风格多样化 ====================
@@ -1955,8 +2554,9 @@ ipcMain.handle("ignore-image", (event, imageId) => {
 ipcMain.handle("get-setting", (event, key) => getSetting(key));
 ipcMain.handle("set-setting", (event, key, value) => {
   setSetting(key, value);
-  // 开机自启开关：保存后立即同步系统登录项，不用等下次重启
+  // 开机自启 / 开始菜单快捷方式：保存后立即同步系统状态，不用等下次重启
   if (key === "auto_start") applyAutoStart();
+  if (key === "start_menu_shortcut") applyStartMenuShortcut();
 });
 
 // ==================== 接口 Profile（ADR-011） ====================
@@ -2666,8 +3266,9 @@ if (!gotSingleInstanceLock) {
     createMainWindow({ show: !startHidden });
     createFloatWindow();
     createTray();
-    // 启动时把系统登录项与设置对齐（升级换名后修掉失效的旧启动项）
+    // 启动时把系统登录项与开始菜单快捷方式与设置对齐（升级换名后修掉失效的旧路径）
     applyAutoStart();
+    applyStartMenuShortcut();
     startPreloadCheck();
     // 识别启动时的桌面壁纸（放在悬浮窗创建之后，好把结果推给它）
     initCurrentImage();

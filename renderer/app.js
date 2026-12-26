@@ -1,5 +1,6 @@
 const SETTINGS_KEYS = [
   'auto_start',
+  'start_menu_shortcut',
   'auto_change_enabled', 'interval', 'llm_timeout', 'image_timeout', 'image_dir', 'temp_clean_interval',
   'image_max_age_days',
   'change_mode', 'style_explore_rate',
@@ -148,23 +149,36 @@ async function waitDbReady() {
 
 // ---------- 页面切换 ----------
 
+function showPage(page) {
+  const nav = el('nav');
+  if (nav) nav.querySelectorAll('button[data-page]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.page === page);
+  });
+  document.querySelectorAll('section.page').forEach((section) => {
+    section.classList.toggle('active', section.dataset.page === page);
+  });
+  const content = document.querySelector('.content');
+  if (content) content.scrollTop = 0;
+  hideHoverPreview();
+  currentPage = page;
+  if (page === 'preload') refreshPreloadStatus();
+  if (page === 'ratelimit') PROFILE_ROLES.forEach((role) => refreshRateLimitStatus(role));
+  if (page === 'gallery') refreshCurrentView();
+  if (page === 'favorites') loadFavorites();
+}
+
 function setupPageNav() {
   const nav = el('nav');
   if (!nav) return;
   nav.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-page]');
     if (!btn) return;
-    const page = btn.dataset.page;
-    nav.querySelectorAll('button[data-page]').forEach((b) => {
-      b.classList.toggle('active', b === btn);
-    });
-    document.querySelectorAll('section.page').forEach((section) => {
-      section.classList.toggle('active', section.dataset.page === page);
-    });
-    const content = document.querySelector('.content');
-    if (content) content.scrollTop = 0;
-    if (page === 'preload') refreshPreloadStatus();
-    if (page === 'ratelimit') PROFILE_ROLES.forEach((role) => refreshRateLimitStatus(role));
+    showPage(btn.dataset.page);
+  });
+  document.addEventListener('click', (e) => {
+    const goto = e.target.closest('[data-goto]');
+    if (!goto) return;
+    showPage(goto.dataset.goto);
   });
 }
 
@@ -935,10 +949,752 @@ async function loadPreview() {
   }
 }
 
+// ---------- 浏览壁纸 / 收藏夹 ----------
+
+const GALLERY_THUMB_CONCURRENCY = 4;
+let galleryAllFiles = [];
+let galleryDir = '';
+let galleryToken = 0;
+const gallerySelected = new Set();
+let gallerySearchText = '';
+let galleryAlbums = [];
+let activeAlbumId = null; // null = 全部收藏（收藏夹页默认视图）
+let favImageSearchText = '';
+let currentPage = 'model';
+let hoverTimer = null;
+let hoverToken = 0;
+let hoverCurrentPath = '';
+let albumEditId = null;
+let assignPaths = [];
+const assignSelected = new Set();
+
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(0) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function formatFileTime(ms) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function isFavoritesPage() {
+  return currentPage === 'favorites';
+}
+
+function matchGalleryQuery(file, text) {
+  const terms = String(text || '').trim().toLowerCase().split(/[\s,，]+/).filter(Boolean);
+  if (!terms.length) return true;
+  const hay = [file.name || '', ...(file.keywords || []), file.prompt || ''].join(' ').toLowerCase();
+  return terms.every((t) => hay.includes(t));
+}
+
+function favoriteCount() {
+  return galleryAllFiles.filter((f) => f.albumIds && f.albumIds.length).length;
+}
+
+function updateFavNavBadge() {
+  const badge = el('favNavBadge');
+  if (!badge) return;
+  const count = favoriteCount();
+  badge.textContent = String(count);
+  badge.style.display = count ? 'inline-block' : 'none';
+}
+
+function visibleGalleryFiles() {
+  if (isFavoritesPage()) {
+    return galleryAllFiles.filter((f) => {
+      const ids = f.albumIds || [];
+      const inScope = activeAlbumId === null ? ids.length > 0 : ids.includes(activeAlbumId);
+      return inScope && matchGalleryQuery(f, favImageSearchText);
+    });
+  }
+  return galleryAllFiles.filter((f) => matchGalleryQuery(f, gallerySearchText));
+}
+
+function hideHoverPreview() {
+  clearTimeout(hoverTimer);
+  hoverTimer = null;
+  hoverToken++;
+  hoverCurrentPath = '';
+  const overlay = el('galleryHoverPreview');
+  if (overlay) overlay.style.display = 'none';
+}
+
+function scheduleHoverPreview(item) {
+  const filePath = item.dataset.path;
+  const file = galleryAllFiles.find((f) => f.path === filePath);
+  hideHoverPreview();
+  if (!file) return;
+  const token = ++hoverToken;
+  hoverCurrentPath = filePath;
+  // 轻微延迟，避免鼠标快速划过时频繁解码 4K 原图
+  hoverTimer = setTimeout(async () => {
+    try {
+      const res = await window.wallpaperApi.getWallpaperThumbnail(filePath, 1000);
+      if (token !== hoverToken || hoverCurrentPath !== filePath) return;
+      if (!res || !res.success || !res.dataUrl) return;
+      const overlay = el('galleryHoverPreview');
+      const img = el('galleryHoverImg');
+      const info = el('galleryHoverInfo');
+      if (!overlay || !img || !info) return;
+      img.src = res.dataUrl;
+      const kws = (file.keywords || []).join('、');
+      info.innerHTML =
+        `${escapeHtml(file.name)} · ${formatFileSize(file.size)}` +
+        (kws ? `<span class="kw">关键词：${escapeHtml(kws)}</span>` : '');
+      overlay.style.display = 'flex';
+    } catch (err) {
+      // 悬停预览失败不影响列表
+    }
+  }, 220);
+}
+
+function setupHoverPreview(grid) {
+  grid.addEventListener('mouseover', (e) => {
+    const item = e.target.closest('.gallery-item');
+    if (!item) return;
+    const overAction = !!e.target.closest('.gallery-del-btn, .gallery-fav-btn, .gallery-check');
+    const overThumb = !!e.target.closest('.gallery-thumb');
+    if (overAction || !overThumb) {
+      // 在按钮/文字区不显示大图，避免挡住删除与收藏操作
+      if (hoverCurrentPath === item.dataset.path) hideHoverPreview();
+      return;
+    }
+    if (hoverCurrentPath === item.dataset.path) return;
+    scheduleHoverPreview(item);
+  });
+  grid.addEventListener('mouseout', (e) => {
+    const item = e.target.closest('.gallery-item');
+    if (!item || item.contains(e.relatedTarget)) return;
+    hideHoverPreview();
+  });
+}
+
+function galleryItemHtml(f) {
+  const kws = Array.isArray(f.keywords) ? f.keywords : [];
+  const shown = kws.slice(0, 5);
+  const extra = kws.length - shown.length;
+  const albumNames = (f.albumIds || [])
+    .map((id) => (galleryAlbums.find((a) => a.id === id) || {}).name)
+    .filter(Boolean);
+  const selected = gallerySelected.has(f.path);
+  const inFav = !!(f.albumIds && f.albumIds.length);
+  const kwHtml = kws.length
+    ? `<div class="gallery-keywords">${shown
+        .map((k) => `<span class="kw-tag" data-kw="${escapeHtml(k)}" title="点击按「${escapeHtml(k)}」筛选">${escapeHtml(k)}</span>`)
+        .join('')}${extra > 0 ? `<span class="kw-tag more" title="${escapeHtml(kws.slice(5).join('、'))}">+${extra}</span>` : ''}</div>`
+    : '<div class="gallery-keywords"><span style="font-size:10px;opacity:.65;">无生成关键词</span></div>';
+  const favHtml = albumNames.length
+    ? `<div class="gallery-albums" title="所属收藏夹：${escapeHtml(albumNames.join('、'))}">★ ${escapeHtml(albumNames.join('、'))}</div>`
+    : '';
+  return `
+    <div class="gallery-item${selected ? ' selected' : ''}" data-path="${escapeHtml(f.path)}" title="${escapeHtml(f.name)} · 悬停查看大图">
+      <input type="checkbox" class="gallery-check" ${selected ? 'checked' : ''} aria-label="选择 ${escapeHtml(f.name)}">
+      <button type="button" class="gallery-fav-btn${inFav ? ' in-fav' : ''}" data-action="favorite" title="${inFav ? '取消收藏' : '一键收藏'}">${inFav ? '★' : '☆'}</button>
+      <button type="button" class="gallery-del-btn" data-action="delete" title="删除这张壁纸">🗑</button>
+      <div class="gallery-thumb placeholder">加载中...</div>
+      <div class="gallery-caption">
+        <span class="name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+        <span>${formatFileSize(f.size)} · ${formatFileTime(f.mtime)}</span>
+        ${kwHtml}
+        ${favHtml}
+      </div>
+    </div>`;
+}
+
+function updateGallerySelectionUI() {
+  const isFav = isFavoritesPage();
+  const grid = el(isFav ? 'favGrid' : 'galleryGrid');
+  const meta = el(isFav ? 'favImagesMeta' : 'galleryMeta');
+  if (grid) {
+    grid.querySelectorAll('.gallery-item').forEach((item) => {
+      const selected = gallerySelected.has(item.dataset.path);
+      item.classList.toggle('selected', selected);
+      const cb = item.querySelector('.gallery-check');
+      if (cb) cb.checked = selected;
+    });
+  }
+  const visible = visibleGalleryFiles();
+  if (meta) {
+    meta.innerHTML =
+      `<strong>${visible.length}</strong> 张${isFav ? '收藏' : '壁纸'}` +
+      (visible.length !== galleryAllFiles.length ? `（共 ${galleryAllFiles.length} 张）` : '') +
+      ` · 已选 <strong>${gallerySelected.size}</strong> 张` +
+      (!isFav && galleryDir ? `<br>目录：${escapeHtml(galleryDir)}` : '');
+  }
+  updateFavNavBadge();
+  const disabled = gallerySelected.size === 0;
+  const buttons = isFav
+    ? ['favAssignBtn', 'favRemoveBtn', 'favDeleteFileBtn']
+    : ['galleryDeleteBtn'];
+  buttons.forEach((id) => {
+    const btn = el(id);
+    if (btn) btn.disabled = disabled;
+  });
+}
+
+async function loadGalleryThumbs(grid, token) {
+  if (!grid) return;
+  const items = Array.from(grid.querySelectorAll('.gallery-item'));
+  let idx = 0;
+  async function worker() {
+    while (idx < items.length) {
+      const item = items[idx++];
+      const filePath = item.dataset.path;
+      const placeholder = item.querySelector('.gallery-thumb');
+      if (!placeholder) continue;
+      try {
+        const res = await window.wallpaperApi.getWallpaperThumbnail(filePath, 260);
+        if (token !== galleryToken || !placeholder.isConnected) return;
+        if (res && res.success && res.dataUrl) {
+          const img = document.createElement('img');
+          img.className = 'gallery-thumb';
+          img.src = res.dataUrl;
+          img.alt = item.querySelector('.name') ? item.querySelector('.name').textContent : '';
+          img.loading = 'lazy';
+          placeholder.replaceWith(img);
+        } else {
+          placeholder.textContent = '无法生成缩略图';
+        }
+      } catch (err) {
+        if (token !== galleryToken || !placeholder.isConnected) return;
+        placeholder.textContent = '缩略图加载失败';
+      }
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(GALLERY_THUMB_CONCURRENCY, items.length) }, () => worker()),
+  );
+}
+
+function renderFavTabs() {
+  const tabs = el('favAlbumTabs');
+  if (!tabs) return;
+  const active = galleryAlbums.find((a) => a.id === activeAlbumId);
+  const title = el('favViewTitle');
+  if (title) title.textContent = active ? active.name : '全部收藏';
+  const renameBtn = el('favRenameBtn');
+  const deleteAlbumBtn = el('favDeleteAlbumBtn');
+  if (renameBtn) renameBtn.disabled = !active;
+  if (deleteAlbumBtn) deleteAlbumBtn.disabled = !active;
+  const removeBtn = el('favRemoveBtn');
+  if (removeBtn) removeBtn.textContent = active ? '移出当前收藏夹' : '取消收藏';
+  tabs.innerHTML =
+    `<button type="button" class="fav-tab${activeAlbumId === null ? ' active' : ''}" data-album-id="">全部收藏 <span class="count">${favoriteCount()}</span></button>` +
+    galleryAlbums.map((a) =>
+      `<button type="button" class="fav-tab${activeAlbumId === a.id ? ' active' : ''}" data-album-id="${a.id}" title="${escapeHtml(a.description || a.name)}">${escapeHtml(a.name)} <span class="count">${a.count}</span></button>`
+    ).join('') +
+    '<button type="button" class="fav-tab" data-album-action="create">+ 新建分类</button>';
+}
+
+function renderGalleryGrid(emptyMessage = '') {
+  const isFav = isFavoritesPage();
+  const grid = el(isFav ? 'favGrid' : 'galleryGrid');
+  const empty = el(isFav ? 'favGridEmpty' : 'galleryEmpty');
+  if (!grid || !empty) return;
+  hideHoverPreview();
+  if (isFav) renderFavTabs();
+  const visible = visibleGalleryFiles();
+  if (!galleryAllFiles.length) {
+    grid.innerHTML = '';
+    empty.style.display = 'block';
+    empty.textContent = emptyMessage || '当前目录还没有壁纸图片。';
+  } else if (!visible.length) {
+    grid.innerHTML = '';
+    empty.style.display = 'block';
+    empty.textContent = isFav
+      ? (activeAlbumId === null
+          ? '还没有收藏的壁纸。在「浏览壁纸」点卡片右上角 ☆ 即可一键收藏。'
+          : '这个收藏夹还没有图片。可从「浏览壁纸」点 ☆ 收藏，再在这里分类。')
+      : '没有匹配当前关键词的壁纸。';
+  } else {
+    empty.style.display = 'none';
+    empty.textContent = '';
+    grid.innerHTML = visible.map(galleryItemHtml).join('');
+  }
+  updateGallerySelectionUI();
+  if (visible.length) loadGalleryThumbs(grid, ++galleryToken);
+}
+
+async function loadAlbums() {
+  try {
+    const res = await window.wallpaperApi.listAlbums();
+    if (!res || !res.success) throw new Error((res && res.error) || '读取收藏夹失败');
+    galleryAlbums = res.albums || [];
+  } catch (err) {
+    galleryAlbums = [];
+    showMessage('读取收藏夹失败：' + err.message, 'error');
+  }
+  if (activeAlbumId !== null && !galleryAlbums.some((a) => a.id === activeAlbumId)) {
+    activeAlbumId = null;
+  }
+}
+
+// 单一数据入口：浏览壁纸与收藏夹共用目录文件列表（含 albumIds），避免两套状态不同步
+async function refreshCurrentView() {
+  const token = ++galleryToken;
+  hideHoverPreview();
+  try {
+    const res = await window.wallpaperApi.listWallpapers();
+    if (token !== galleryToken) return;
+    if (!res || !res.success) {
+      galleryAllFiles = [];
+      updateFavNavBadge();
+      renderGalleryGrid('读取目录失败：' + ((res && res.error) || '未知错误'));
+      return;
+    }
+    galleryDir = res.dir || '';
+    galleryAllFiles = Array.isArray(res.files) ? res.files : [];
+    const validPaths = new Set(galleryAllFiles.map((f) => f.path));
+    for (const p of Array.from(gallerySelected)) {
+      if (!validPaths.has(p)) gallerySelected.delete(p);
+    }
+    updateFavNavBadge();
+    if (isFavoritesPage()) await loadAlbums();
+    if (token !== galleryToken) return;
+    renderGalleryGrid(
+      res.exists
+        ? (isFavoritesPage() ? '还没有收藏的壁纸。在「浏览壁纸」点卡片右上角 ☆ 即可一键收藏。' : '当前目录还没有壁纸图片。')
+        : '图片目录尚不存在，生成第一张壁纸后会自动创建，也可以点「打开目录」。',
+    );
+  } catch (err) {
+    if (token !== galleryToken) return;
+    galleryAllFiles = [];
+    updateFavNavBadge();
+    renderGalleryGrid('读取目录失败：' + (err.message || err));
+  }
+}
+
+async function loadFavorites() {
+  activeAlbumId = null; // 每次进入收藏夹先看「全部收藏」，不用先找分类
+  favImageSearchText = '';
+  const input = el('favImageSearch');
+  if (input) input.value = '';
+  gallerySelected.clear();
+  await refreshCurrentView();
+}
+
+// 一键收藏 / 取消收藏：★ 直接效果，不再弹窗要求选分类
+async function toggleFavorite(filePath) {
+  const file = galleryAllFiles.find((f) => f.path === filePath);
+  if (!file) return;
+  const inFav = !!(file.albumIds && file.albumIds.length);
+  try {
+    if (inFav) {
+      const res = await window.wallpaperApi.removeFavorite({ paths: [filePath] });
+      if (!res || !res.success) throw new Error((res && res.error) || '取消收藏失败');
+      showMessage('已取消收藏', 'success');
+    } else {
+      const res = await window.wallpaperApi.addFavorite({ paths: [filePath] });
+      if (!res || !res.success) throw new Error((res && res.error) || '收藏失败');
+      showMessage('★ 已一键收藏，可在「★ 收藏夹」查看或分类', 'success');
+    }
+    await refreshCurrentView();
+  } catch (err) {
+    showMessage((inFav ? '取消收藏失败：' : '收藏失败：') + (err.message || err), 'error');
+  }
+}
+
+// 把已选收藏图片加入其它分类（保留原有分类）
+function closeAssignModal() {
+  const modal = el('assignModal');
+  if (modal) modal.style.display = 'none';
+  assignPaths = [];
+  assignSelected.clear();
+}
+
+async function openAssignModal() {
+  assignPaths = Array.from(gallerySelected);
+  if (!assignPaths.length) return;
+  assignSelected.clear();
+  try {
+    await loadAlbums();
+    renderFavTabs();
+    el('assignCount').innerHTML = `已选 <strong>${assignPaths.length}</strong> 张收藏图片`;
+    el('assignNewName').value = '';
+    renderAssignList();
+    el('assignModal').style.display = 'flex';
+  } catch (err) {
+    showMessage('读取分类失败：' + err.message, 'error');
+  }
+}
+
+function renderAssignList() {
+  const list = el('assignAlbumList');
+  if (!list) return;
+  if (!galleryAlbums.length) {
+    list.innerHTML = '<div class="gallery-empty" style="padding:16px 0;">还没有分类，请在下方输入名称新建。</div>';
+    return;
+  }
+  list.innerHTML = galleryAlbums.map((a) => `
+    <label class="fav-option">
+      <input type="checkbox" data-assign-id="${a.id}" ${assignSelected.has(a.id) ? 'checked' : ''}>
+      <span>${escapeHtml(a.name)}</span>
+      <small>${a.count} 张</small>
+    </label>`).join('');
+}
+
+async function createAssignAlbum() {
+  const name = el('assignNewName').value.trim();
+  if (!name) {
+    showMessage('请输入分类名称', 'error');
+    return;
+  }
+  try {
+    const res = await window.wallpaperApi.createAlbum({ name });
+    if (!res || !res.success) throw new Error((res && res.error) || '新建失败');
+    galleryAlbums.unshift(res.album);
+    assignSelected.add(res.album.id);
+    el('assignNewName').value = '';
+    renderAssignList();
+    showMessage(`已新建分类「${res.album.name}」，点「确定」完成归类`, 'success');
+  } catch (err) {
+    showMessage('新建分类失败：' + err.message, 'error');
+  }
+}
+
+async function saveAssignModal() {
+  const albumIds = Array.from(assignSelected);
+  if (!albumIds.length) {
+    showMessage('请至少勾选一个分类', 'error');
+    return;
+  }
+  try {
+    const res = await window.wallpaperApi.addFavorite({ paths: assignPaths, albumIds });
+    if (!res || !res.success) throw new Error((res && res.error) || '归类失败');
+    closeAssignModal();
+    showMessage(`已加入 ${albumIds.length} 个分类`, 'success');
+    await refreshCurrentView();
+  } catch (err) {
+    showMessage('归类失败：' + err.message, 'error');
+  }
+}
+
+function closeAlbumEditModal() {
+  const modal = el('albumEditModal');
+  if (modal) modal.style.display = 'none';
+  albumEditId = null;
+}
+
+function openAlbumEditModal(album = null) {
+  albumEditId = album ? album.id : null;
+  el('albumEditTitle').textContent = album ? '重命名收藏夹' : '新建收藏夹';
+  el('albumEditName').value = album ? album.name : '';
+  el('albumEditDesc').value = album ? album.description || '' : '';
+  el('albumEditModal').style.display = 'flex';
+  setTimeout(() => el('albumEditName').focus(), 0);
+}
+
+async function saveAlbumEditModal() {
+  const name = el('albumEditName').value.trim();
+  const description = el('albumEditDesc').value.trim();
+  const isCreate = albumEditId === null;
+  if (!name) {
+    showMessage('请输入收藏夹名称', 'error');
+    return;
+  }
+  try {
+    const res = isCreate
+      ? await window.wallpaperApi.createAlbum({ name, description })
+      : await window.wallpaperApi.updateAlbum({ id: albumEditId, name, description });
+    if (!res || !res.success) {
+      showMessage('保存失败：' + ((res && res.error) || '未知错误'), 'error');
+      return;
+    }
+    closeAlbumEditModal();
+    showMessage(isCreate ? `已新建收藏夹「${res.album.name}」` : '收藏夹已更新', 'success');
+    if (isCreate) activeAlbumId = res.album.id;
+    await refreshCurrentView();
+  } catch (err) {
+    showMessage('保存失败：' + err.message, 'error');
+  }
+}
+
+async function deleteSingleWallpaper(filePath) {
+  const file = galleryAllFiles.find((f) => f.path === filePath);
+  const inFav = !!(file && file.albumIds && file.albumIds.length);
+  const isFavPage = isFavoritesPage();
+  // 收藏夹页里的单图删除是用户显式确认的操作；普通图库里收藏图片仍受保护
+  const allowFavorite = isFavPage;
+  if (!file) return;
+  const msg = inFav && !isFavPage
+    ? `确认删除「${file.name}」吗？\n该图片已加入收藏夹，删除后会同时从收藏夹移除，且不可恢复。`
+    : isFavPage
+      ? `确认从磁盘彻底删除「${file.name}」吗？\n此操作不可恢复，会同时从所有收藏夹移除。`
+      : `确认删除「${file.name}」吗？\n此操作不可恢复；正在显示的壁纸会自动跳过。`;
+  if (!confirm(msg)) return;
+  try {
+    const res = await window.wallpaperApi.deleteWallpapers([filePath], { allowFavorite });
+    if (!res || (!res.success && !res.deleted)) {
+      const reason = res && res.favorited ? '图片已收藏（受保护）' : res && res.skipped ? '图片正在使用或已不存在' : (res && res.error) || '未知错误';
+      showMessage('删除失败：' + reason, 'error');
+      return;
+    }
+    gallerySelected.delete(filePath);
+    hideHoverPreview();
+    let text = `已删除 ${res.deleted} 张`;
+    if (res.favorited) text += `，保护跳过 ${res.favorited} 张（已收藏）`;
+    const otherSkipped = Math.max(0, (res.skipped || 0) - (res.favorited || 0));
+    if (otherSkipped) text += `，跳过 ${otherSkipped} 张（正在使用或已不存在）`;
+    if (res.failed) text += `，失败 ${res.failed} 张`;
+    showMessage(text, res.failed || !res.deleted ? 'error' : 'success');
+    await refreshCurrentView();
+  } catch (err) {
+    showMessage('删除失败：' + (err.message || err), 'error');
+  }
+}
+
+function setupGridEvents(grid) {
+  if (!grid) return;
+  grid.addEventListener('click', (e) => {
+    const delBtn = e.target.closest('.gallery-del-btn');
+    if (delBtn) {
+      e.stopPropagation();
+      hideHoverPreview();
+      deleteSingleWallpaper(delBtn.closest('.gallery-item').dataset.path);
+      return;
+    }
+    const favBtn = e.target.closest('.gallery-fav-btn');
+    if (favBtn) {
+      e.stopPropagation();
+      hideHoverPreview();
+      toggleFavorite(favBtn.closest('.gallery-item').dataset.path);
+      return;
+    }
+    const kwTag = e.target.closest('.kw-tag');
+    if (kwTag && !kwTag.classList.contains('more')) {
+      e.stopPropagation();
+      const kw = kwTag.dataset.kw;
+      const searchEl = el(isFavoritesPage() ? 'favImageSearch' : 'gallerySearch');
+      if (searchEl) searchEl.value = kw;
+      if (isFavoritesPage()) favImageSearchText = kw;
+      else gallerySearchText = kw;
+      renderGalleryGrid();
+      return;
+    }
+    if (e.target.classList.contains('gallery-check')) return;
+    const item = e.target.closest('.gallery-item');
+    if (!item) return;
+    const p = item.dataset.path;
+    if (gallerySelected.has(p)) gallerySelected.delete(p);
+    else gallerySelected.add(p);
+    updateGallerySelectionUI();
+  });
+  grid.addEventListener('change', (e) => {
+    if (!e.target.classList.contains('gallery-check')) return;
+    const item = e.target.closest('.gallery-item');
+    if (!item) return;
+    if (e.target.checked) gallerySelected.add(item.dataset.path);
+    else gallerySelected.delete(item.dataset.path);
+    updateGallerySelectionUI();
+  });
+  setupHoverPreview(grid);
+}
+
+function setupGalleryEvents() {
+  setupGridEvents(el('galleryGrid'));
+  setupGridEvents(el('favGrid'));
+
+  const gallerySearch = el('gallerySearch');
+  if (gallerySearch) gallerySearch.addEventListener('input', () => {
+    gallerySearchText = gallerySearch.value;
+    renderGalleryGrid();
+  });
+  const favImageSearch = el('favImageSearch');
+  if (favImageSearch) favImageSearch.addEventListener('input', () => {
+    favImageSearchText = favImageSearch.value;
+    renderGalleryGrid();
+  });
+
+  const refreshBtn = el('galleryRefreshBtn');
+  if (refreshBtn) refreshBtn.addEventListener('click', () => refreshCurrentView());
+
+  const selectAll = () => {
+    visibleGalleryFiles().forEach((f) => gallerySelected.add(f.path));
+    updateGallerySelectionUI();
+  };
+  const clearSelection = () => {
+    gallerySelected.clear();
+    updateGallerySelectionUI();
+  };
+  ['gallerySelectAllBtn', 'favSelectAllBtn'].forEach((id) => {
+    const btn = el(id);
+    if (btn) btn.addEventListener('click', selectAll);
+  });
+  ['galleryClearSelBtn', 'favClearSelBtn'].forEach((id) => {
+    const btn = el(id);
+    if (btn) btn.addEventListener('click', clearSelection);
+  });
+
+  const openDirBtn = el('galleryOpenDirBtn');
+  if (openDirBtn) openDirBtn.addEventListener('click', async () => {
+    try {
+      const res = await window.wallpaperApi.openWallpaperDir();
+      if (!res || !res.success) {
+        alert('打开目录失败：' + ((res && res.error) || '未知错误'));
+      }
+    } catch (err) {
+      alert('打开目录失败：' + (err.message || err));
+    }
+  });
+
+  const deleteBtn = el('galleryDeleteBtn');
+  if (deleteBtn) deleteBtn.addEventListener('click', async () => {
+    const targets = Array.from(gallerySelected);
+    if (!targets.length) return;
+    if (!confirm(`确认删除选中的 ${targets.length} 张壁纸？\n此操作不可恢复；正在显示或已加入收藏夹的壁纸会自动跳过。`)) return;
+    deleteBtn.disabled = true;
+    deleteBtn.textContent = '删除中...';
+    try {
+      const res = await window.wallpaperApi.deleteWallpapers(targets);
+      let text = `已删除 ${res.deleted} 张`;
+      if (res.favorited) text += `，保护跳过 ${res.favorited} 张（已收藏）`;
+      if (res.skipped - res.favorited > 0) text += `，跳过 ${res.skipped - res.favorited} 张（正在使用或已不存在）`;
+      if (res.failed) text += `，失败 ${res.failed} 张`;
+      showMessage(text, res.failed ? 'error' : 'success');
+      gallerySelected.clear();
+      await refreshCurrentView();
+    } catch (err) {
+      showMessage('删除失败：' + (err.message || err), 'error');
+    } finally {
+      deleteBtn.textContent = '删除所选';
+      updateGallerySelectionUI();
+    }
+  });
+
+  // 收藏夹分类标签：全部收藏 / 某个分类 / 新建分类
+  const favAlbumTabs = el('favAlbumTabs');
+  if (favAlbumTabs) favAlbumTabs.addEventListener('click', (e) => {
+    const create = e.target.closest('[data-album-action="create"]');
+    if (create) {
+      openAlbumEditModal();
+      return;
+    }
+    const tab = e.target.closest('[data-album-id]');
+    if (!tab) return;
+    const val = tab.dataset.albumId;
+    activeAlbumId = val ? Number(val) : null;
+    gallerySelected.clear();
+    renderGalleryGrid();
+  });
+
+  const favNewBtn = el('favNewBtn');
+  if (favNewBtn) favNewBtn.addEventListener('click', () => openAlbumEditModal());
+
+  const favRenameBtn = el('favRenameBtn');
+  if (favRenameBtn) favRenameBtn.addEventListener('click', () => {
+    const album = galleryAlbums.find((a) => a.id === activeAlbumId);
+    if (album) openAlbumEditModal(album);
+  });
+
+  const favDeleteAlbumBtn = el('favDeleteAlbumBtn');
+  if (favDeleteAlbumBtn) favDeleteAlbumBtn.addEventListener('click', async () => {
+    const album = galleryAlbums.find((a) => a.id === activeAlbumId);
+    if (!album) return;
+    if (!confirm(`确认删除收藏夹「${album.name}」吗？\n只删除收藏关系，不会删除磁盘上的壁纸文件。`)) return;
+    try {
+      const res = await window.wallpaperApi.deleteAlbum(album.id);
+      if (!res || !res.success) throw new Error((res && res.error) || '删除失败');
+      showMessage(`已删除收藏夹「${album.name}」`, 'success');
+      activeAlbumId = null;
+      await refreshCurrentView();
+    } catch (err) {
+      showMessage('删除收藏夹失败：' + err.message, 'error');
+    }
+  });
+
+  const favAssignBtn = el('favAssignBtn');
+  if (favAssignBtn) favAssignBtn.addEventListener('click', openAssignModal);
+  const assignList = el('assignAlbumList');
+  if (assignList) assignList.addEventListener('change', (e) => {
+    const cb = e.target.closest('input[data-assign-id]');
+    if (!cb) return;
+    const id = Number(cb.dataset.assignId);
+    if (cb.checked) assignSelected.add(id);
+    else assignSelected.delete(id);
+  });
+  const assignSave = el('assignSave');
+  if (assignSave) assignSave.addEventListener('click', saveAssignModal);
+  const assignCancel = el('assignCancel');
+  if (assignCancel) assignCancel.addEventListener('click', closeAssignModal);
+  const assignCreateBtn = el('assignCreateBtn');
+  if (assignCreateBtn) assignCreateBtn.addEventListener('click', createAssignAlbum);
+  const assignNewName = el('assignNewName');
+  if (assignNewName) assignNewName.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') createAssignAlbum();
+  });
+
+  const favRemoveBtn = el('favRemoveBtn');
+  if (favRemoveBtn) favRemoveBtn.addEventListener('click', async () => {
+    const targets = Array.from(gallerySelected);
+    if (!targets.length) return;
+    try {
+      const res = await window.wallpaperApi.removeFavorite({
+        paths: targets,
+        albumIds: activeAlbumId === null ? [] : [activeAlbumId],
+      });
+      if (!res || !res.success) throw new Error((res && res.error) || '移出失败');
+      showMessage(activeAlbumId === null ? `已取消收藏 ${targets.length} 张（磁盘文件保留）` : `已从当前收藏夹移出 ${targets.length} 张（磁盘文件保留）`, 'success');
+      gallerySelected.clear();
+      await refreshCurrentView();
+    } catch (err) {
+      showMessage('移出失败：' + err.message, 'error');
+    }
+  });
+
+  const favDeleteFileBtn = el('favDeleteFileBtn');
+  if (favDeleteFileBtn) favDeleteFileBtn.addEventListener('click', async () => {
+    const targets = Array.from(gallerySelected);
+    if (!targets.length) return;
+    if (!confirm(`确认从磁盘彻底删除选中的 ${targets.length} 张壁纸？\n此操作不可恢复，会同时从所有收藏夹中移除。`)) return;
+    favDeleteFileBtn.disabled = true;
+    try {
+      const res = await window.wallpaperApi.deleteWallpapers(targets, { allowFavorite: true });
+      let text = `已删除 ${res.deleted} 张`;
+      if (res.skipped) text += `，跳过 ${res.skipped} 张（正在使用或已不存在）`;
+      if (res.failed) text += `，失败 ${res.failed} 张`;
+      showMessage(text, res.failed ? 'error' : 'success');
+      gallerySelected.clear();
+      await refreshCurrentView();
+    } catch (err) {
+      showMessage('删除失败：' + (err.message || err), 'error');
+    } finally {
+      updateGallerySelectionUI();
+    }
+  });
+
+  const albumEditSave = el('albumEditSave');
+  if (albumEditSave) albumEditSave.addEventListener('click', saveAlbumEditModal);
+  const albumEditCancel = el('albumEditCancel');
+  if (albumEditCancel) albumEditCancel.addEventListener('click', closeAlbumEditModal);
+  const albumEditName = el('albumEditName');
+  if (albumEditName) albumEditName.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') saveAlbumEditModal();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    hideHoverPreview();
+    closeAssignModal();
+    closeAlbumEditModal();
+  });
+
+  // 滚动或切页时关闭悬停大图，避免残留在屏幕中央
+  const content = document.querySelector('.content');
+  if (content) content.addEventListener('scroll', hideHoverPreview, { passive: true });
+}
+
 // ---------- 启动 ----------
 
 setupPageNav();
+setupGalleryEvents();
 loadSettings();
+refreshCurrentView();
 setupIdleReset();
 setupThemeListeners();
 setupRateLimitEvents();

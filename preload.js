@@ -55,6 +55,19 @@ contextBridge.exposeInMainWorld('wallpaperApi', {
   // 打开日志目录 / 获取日志路径
   openLogDir: () => ipcRenderer.invoke('open-log-dir'),
   getLogDir: () => ipcRenderer.invoke('get-log-dir'),
+  // 浏览壁纸：列出当前图片目录（含关键词）、按需生成缩略图/大图预览、打开目录、批量删除
+  listWallpapers: () => ipcRenderer.invoke('list-wallpapers'),
+  getWallpaperThumbnail: (filePath, width) => ipcRenderer.invoke('get-wallpaper-thumbnail', filePath, width),
+  openWallpaperDir: () => ipcRenderer.invoke('open-wallpaper-dir'),
+  deleteWallpapers: (paths, options) => ipcRenderer.invoke('delete-wallpapers', paths, options),
+  // 收藏夹：相册增删改查、图片收藏/移出
+  listAlbums: () => ipcRenderer.invoke('list-albums'),
+  createAlbum: (args) => ipcRenderer.invoke('create-album', args),
+  updateAlbum: (args) => ipcRenderer.invoke('update-album', args),
+  deleteAlbum: (id) => ipcRenderer.invoke('delete-album', id),
+  listAlbumImages: (id) => ipcRenderer.invoke('list-album-images', id),
+  addFavorite: (args) => ipcRenderer.invoke('add-favorite', args),
+  removeFavorite: (args) => ipcRenderer.invoke('remove-favorite', args),
   // 接收主进程发来的悬浮窗提示（托盘操作后反馈）
   onFloatHint: (callback) => {
     ipcRenderer.on('float-hint', (event, payload) => callback(payload));
